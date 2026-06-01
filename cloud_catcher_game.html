@@ -1,0 +1,476 @@
+
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"/></head>
+<body style="margin:0;padding:0;background:transparent;">
+<div id="root"></div>
+<script src="https://cdn.jsdelivr.net/npm/react@18/umd/react.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+const {useState,useEffect,useRef,useCallback}=React;
+const e=React.createElement;
+
+const W=480,H=580;
+const BASKET_W=72,BASKET_H=44;
+const DROP_TYPES=[
+  {type:"raindrop",color:"#7ecef4",dark:"#3a8ac4",points:10,emoji:"💧",speed:1},
+  {type:"star",color:"#ffe066",dark:"#c8a800",points:25,emoji:"⭐",speed:1.4},
+  {type:"heart",color:"#ff8fab",dark:"#c9506a",points:20,emoji:"🩷",speed:1.2},
+  {type:"cloud",color:"#d0eaff",dark:"#7ab2d4",points:15,emoji:"☁️",speed:0.9},
+  {type:"bomb",color:"#555",dark:"#222",points:-40,emoji:"💣",speed:1.6,bad:true},
+  {type:"rainbow",color:"#b89cff",dark:"#7050c8",points:50,emoji:"🌈",speed:1.8,special:true},
+];
+
+const CLOUD_SHAPES=[
+  {x:60,y:60},{x:180,y:30},{x:320,y:55},{x:420,y:35},
+];
+
+let nextId=1;
+
+function makeDrop(level){
+  const pool=DROPS_FOR_LEVEL(level);
+  const t=pool[Math.floor(Math.random()*pool.length)];
+  return {
+    id:nextId++,
+    x:40+Math.random()*(W-80),
+    y:-30,
+    ...t,
+    speedMult:0.85+level*0.08+Math.random()*0.3,
+    wobble:Math.random()*Math.PI*2,
+    size:22+Math.random()*10,
+  };
+}
+
+function DROPS_FOR_LEVEL(level){
+  if(level<=2) return DROP_TYPES.filter(d=>!d.bad&&!d.special);
+  if(level<=4) return DROP_TYPES.filter(d=>!d.special);
+  return DROP_TYPES;
+}
+
+const BG_COLORS=[
+  {sky1:"#b8e4ff",sky2:"#e8f7ff",ground:"#a8d89a"},
+  {sky1:"#ffd6ec",sky2:"#fff0f8",ground:"#c8e8a0"},
+  {sky1:"#c8b8ff",sky2:"#ece8ff",ground:"#88c880"},
+  {sky1:"#ffe4a0",sky2:"#fff8e0",ground:"#90d870"},
+];
+
+function lerp(a,b,t){return a+(b-a)*t;}
+
+function App(){
+  const [phase,setPhase]=useState("menu"); // menu|play|pause|over
+  const [score,setScore]=useState(0);
+  const [best,setBest]=useState(0);
+  const [lives,setLives]=useState(3);
+  const [level,setLevel]=useState(1);
+  const [drops,setDrops]=useState([]);
+  const [basketX,setBasketX]=useState(W/2);
+  const [particles,setParticles]=useState([]);
+  const [collected,setCollected]=useState([]);
+  const [combo,setCombo]=useState(0);
+  const [comboFlash,setComboFlash]=useState(null);
+  const [shakeBasket,setShakeBasket]=useState(false);
+  const [bgIdx,setBgIdx]=useState(0);
+  const [clouds,setClouds]=useState(CLOUD_SHAPES.map(c=>({...c,speed:0.2+Math.random()*0.3})));
+  const [frameNum,setFrameNum]=useState(0);
+
+  const stateRef=useRef({});
+  stateRef.current={score,lives,level,drops,basketX,particles,collected,combo,phase,bgIdx,clouds,frameNum};
+
+  const raf=useRef(null);
+  const lastDrop=useRef(0);
+  const lastFrame=useRef(null);
+  const mouseX=useRef(W/2);
+  const touchX=useRef(null);
+
+  const spawnParticles=useCallback((x,y,color,count=8)=>{
+    const ps=Array.from({length:count},(_,i)=>({
+      id:nextId++,x,y,
+      vx:(Math.random()-0.5)*5,
+      vy:-2-Math.random()*4,
+      color,
+      life:1,alpha:1,size:4+Math.random()*5,
+    }));
+    setParticles(p=>[...p,...ps]);
+  },[]);
+
+  const gameLoop=useCallback((ts)=>{
+    raf.current=requestAnimationFrame(gameLoop);
+    if(!lastFrame.current){lastFrame.current=ts;}
+    const dt=Math.min((ts-lastFrame.current)/16.67,3);
+    lastFrame.current=ts;
+
+    const st=stateRef.current;
+    if(st.phase!=="play") return;
+
+    // move clouds
+    setClouds(cls=>cls.map(c=>({...c,x:(c.x+c.speed*dt)%(W+120)-20})));
+
+    // spawn drops
+    const spawnInterval=Math.max(900-st.level*60,380);
+    if(ts-lastDrop.current>spawnInterval){
+      lastDrop.current=ts;
+      setDrops(d=>[...d,makeDrop(st.level)]);
+    }
+
+    // update drops
+    let newLives=st.lives;
+    let newScore=st.score;
+    let newCombo=st.combo;
+    let newBgIdx=st.bgIdx;
+    const colls=[];
+    const survived=[];
+    const bx=mouseX.current;
+
+    setDrops(prev=>{
+      const next=[];
+      prev.forEach(d=>{
+        const ny=d.y+d.speed*d.speedMult*dt*1.5;
+        const wobX=Math.sin(d.wobble+ny*0.04)*6;
+        const nx=d.x+wobX*0.1;
+        const wd=d.wobble+0.04*dt;
+
+        // check basket collision
+        const bLeft=bx-BASKET_W/2, bRight=bx+BASKET_W/2;
+        const bTop=H-90;
+        if(ny+d.size*0.5>bTop&&ny-d.size*0.5<bTop+BASKET_H&&nx>bLeft&&nx<bRight){
+          colls.push(d);
+          spawnParticles(nx,bTop,d.color,d.bad?6:10);
+          if(d.bad){
+            newCombo=0;
+            newLives=Math.max(0,newLives-1);
+            setShakeBasket(true);
+            setTimeout(()=>setShakeBasket(false),400);
+          } else {
+            const mult=newCombo>=3?2:newCombo>=6?3:1;
+            newScore+=d.points*(newCombo>=3?2:1);
+            newCombo++;
+            if(newCombo===3||newCombo===6||newCombo===10){
+              setComboFlash(newCombo);
+              setTimeout(()=>setComboFlash(null),800);
+            }
+          }
+          setCollected(c=>[...c,{id:d.id,x:nx,y:bTop,points:d.bad?d.points:d.points*(newCombo>=3?2:1),color:d.color,bad:d.bad}]);
+          setTimeout(()=>setCollected(c=>c.filter(x=>x.id!==d.id)),900);
+        } else if(ny>H+40){
+          if(!d.bad){ newCombo=0; }
+          survived.push("miss");
+        } else {
+          next.push({...d,y:ny,x:nx,wobble:wd});
+        }
+      });
+      return next;
+    });
+
+    // update lives/score/level
+    if(newLives<=0){
+      setPhase("over");
+      setBest(b=>Math.max(b,newScore));
+      return;
+    }
+    if(newScore>=st.level*300){
+      const nl=st.level+1;
+      setLevel(nl);
+      setBgIdx((st.bgIdx+1)%BG_COLORS.length);
+    }
+    setLives(newLives);
+    setScore(newScore);
+    setCombo(newCombo);
+
+    // particles
+    setParticles(ps=>ps
+      .map(p=>({...p,x:p.x+p.vx*dt,y:p.y+p.vy*dt,vy:p.vy+0.18*dt,life:p.life-0.04*dt,alpha:p.life}))
+      .filter(p=>p.life>0)
+    );
+
+    setFrameNum(f=>f+1);
+  },[spawnParticles]);
+
+  useEffect(()=>{
+    if(phase==="play"){
+      lastFrame.current=null;
+      raf.current=requestAnimationFrame(gameLoop);
+    } else {
+      cancelAnimationFrame(raf.current);
+    }
+    return()=>cancelAnimationFrame(raf.current);
+  },[phase,gameLoop]);
+
+  const startGame=()=>{
+    setScore(0);setLives(3);setLevel(1);setDrops([]);
+    setParticles([]);setCollected([]);setCombo(0);setBasketX(W/2);
+    mouseX.current=W/2; lastDrop.current=0;
+    setBgIdx(0);setPhase("play");
+  };
+
+  const handleMouseMove=useCallback((ev)=>{
+    const rect=ev.currentTarget.getBoundingClientRect();
+    const x=(ev.clientX-rect.left)*(W/rect.width);
+    mouseX.current=Math.max(BASKET_W/2,Math.min(W-BASKET_W/2,x));
+    setBasketX(mouseX.current);
+  },[]);
+
+  const handleTouch=useCallback((ev)=>{
+    ev.preventDefault();
+    const rect=ev.currentTarget.getBoundingClientRect();
+    const x=(ev.touches[0].clientX-rect.left)*(W/rect.width);
+    mouseX.current=Math.max(BASKET_W/2,Math.min(W-BASKET_W/2,x));
+    setBasketX(mouseX.current);
+  },[]);
+
+  const bg=BG_COLORS[bgIdx];
+  const skyMid=lerp(0,1,Math.min(level/8,1));
+
+  return e("div",{
+    style:{width:"100%",display:"flex",justifyContent:"center",alignItems:"flex-start",
+      fontFamily:"'Nunito',sans-serif",userSelect:"none"},
+    onMouseMove:phase==="play"?handleMouseMove:undefined,
+    onTouchMove:phase==="play"?handleTouch:undefined,
+    onTouchStart:phase==="play"?handleTouch:undefined,
+  },
+    e("style",null,`
+      @import url('https://fonts.googleapis.com/css2?family=Nunito:wght@700;800;900&family=Fredoka+One&display=swap');
+      @keyframes floatUp{0%{opacity:1;transform:translateY(0) scale(1)}100%{opacity:0;transform:translateY(-55px) scale(1.3)}}
+      @keyframes popIn{0%{opacity:0;transform:scale(.3) rotate(-20deg)}65%{transform:scale(1.25) rotate(5deg)}100%{opacity:1;transform:scale(1)}}
+      @keyframes shakeB{0%,100%{transform:translateX(0)}25%{transform:translateX(-8px)}75%{transform:translateX(8px)}}
+      @keyframes heartbeat{0%,100%{transform:scale(1)}50%{transform:scale(1.25)}}
+      @keyframes groundWave{0%,100%{transform:scaleY(1)}50%{transform:scaleY(1.04)}}
+      @keyframes spinDrop{from{transform:rotate(0)}to{transform:rotate(360deg)}}
+      @keyframes fadeIn{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:translateY(0)}}
+      @keyframes menuPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.04)}}
+    `),
+    e("svg",{
+      width:W,height:H,viewBox:`0 0 ${W} ${H}`,
+      style:{display:"block",cursor:phase==="play"?"none":"default",
+        borderRadius:24,boxShadow:"0 8px 48px rgba(0,0,0,0.25)",
+        background:bg.sky1,maxWidth:"100%",touchAction:"none"},
+    },
+      // Sky gradient
+      e("defs",null,
+        e("linearGradient",{id:"skyGrad",x1:"0%",y1:"0%",x2:"0%",y2:"100%"},
+          e("stop",{offset:"0%",stopColor:bg.sky1}),
+          e("stop",{offset:"100%",stopColor:bg.sky2}),
+        ),
+        e("radialGradient",{id:"sunGrad",cx:"50%",cy:"50%",r:"50%"},
+          e("stop",{offset:"0%",stopColor:"#fff9c0"}),
+          e("stop",{offset:"100%",stopColor:"#ffd740"}),
+        ),
+        e("linearGradient",{id:"groundGrad",x1:"0%",y1:"0%",x2:"0%",y2:"100%"},
+          e("stop",{offset:"0%",stopColor:bg.ground}),
+          e("stop",{offset:"100%",stopColor:"#70b860"}),
+        ),
+        e("filter",{id:"glow"},
+          e("feGaussianBlur",{stdDeviation:"3",result:"blur"}),
+          e("feMerge",null,e("feMergeNode",{in:"blur"}),e("feMergeNode",{in:"SourceGraphic"}))
+        ),
+      ),
+
+      // Sky BG
+      e("rect",{x:0,y:0,width:W,height:H,fill:"url(#skyGrad)"}),
+
+      // Sun
+      e("circle",{cx:W-70,cy:70,r:38,fill:"url(#sunGrad)",opacity:0.9}),
+      e("circle",{cx:W-70,cy:70,r:44,fill:"#ffd740",opacity:0.18}),
+
+      // Moving clouds
+      ...clouds.map((cl,i)=>
+        e("g",{key:"cl"+i,transform:`translate(${cl.x},${cl.y})`},
+          e("ellipse",{cx:0,cy:0,rx:45,ry:22,fill:"white",opacity:0.85}),
+          e("ellipse",{cx:-22,cy:6,rx:28,ry:18,fill:"white",opacity:0.85}),
+          e("ellipse",{cx:22,cy:6,rx:28,ry:18,fill:"white",opacity:0.85}),
+        )
+      ),
+
+      // Ground
+      e("ellipse",{cx:W/2,cy:H-30,rx:W*0.7,ry:40,fill:"#90d870",opacity:0.3}),
+      e("rect",{x:0,y:H-60,width:W,height:60,fill:"url(#groundGrad)",rx:0}),
+      e("ellipse",{cx:W/2,cy:H-58,rx:W/2+10,ry:14,fill:"#a8e080",opacity:0.8}),
+
+      // Flowers on ground
+      ...[40,100,170,260,360,430].map((fx,fi)=>
+        e("g",{key:"fl"+fi,transform:`translate(${fx},${H-58})`},
+          e("line",{x1:0,y1:0,x2:0,y2:-14,stroke:"#5a9a40",strokeWidth:2}),
+          e("circle",{cx:0,cy:-18,r:6,fill:["#ff8fab","#ffe066","#ff8fab","#b8e4ff","#c9b1ff","#ffd6a5"][fi],opacity:0.9}),
+          e("circle",{cx:0,cy:-18,r:3,fill:"white",opacity:0.8}),
+        )
+      ),
+
+      // Falling drops
+      ...drops.map(d=>{
+        const wobX=Math.sin(d.wobble+d.y*0.04)*6;
+        const col=COLORS_MAP[d.type]||d;
+        return e("g",{key:d.id,transform:`translate(${d.x+wobX},${d.y})`},
+          d.type==="raindrop"&&e("ellipse",{cx:0,cy:0,rx:d.size*0.45,ry:d.size*0.65,fill:d.color,opacity:0.92}),
+          d.type==="raindrop"&&e("path",{d:`M0,${-d.size*0.65} Q${d.size*0.3},${-d.size*1.1} 0,${-d.size*1.3} Q${-d.size*0.3},${-d.size*1.1} 0,${-d.size*0.65}`,fill:d.color,opacity:0.92}),
+          d.type==="star"&&e("polygon",{
+            points:[0,1,2,3,4].map(i=>{
+              const a=i*72-90, r=i%2===0?d.size*0.9:d.size*0.4;
+              return `${Math.cos(a*Math.PI/180)*r},${Math.sin(a*Math.PI/180)*r}`;
+            }).join(" "),
+            fill:d.color,stroke:d.dark,strokeWidth:1.5
+          }),
+          d.type==="heart"&&e("path",{
+            d:`M0,${d.size*0.35} C${-d.size*0.05},${d.size*0.2} ${-d.size*0.9},${-d.size*0.3} ${-d.size*0.5},${-d.size*0.55} C${-d.size*0.2},${-d.size*0.85} 0,${-d.size*0.5} 0,${-d.size*0.25} C0,${-d.size*0.5} ${d.size*0.2},${-d.size*0.85} ${d.size*0.5},${-d.size*0.55} C${d.size*0.9},${-d.size*0.3} ${d.size*0.05},${d.size*0.2} 0,${d.size*0.35}`,
+            fill:d.color,stroke:d.dark,strokeWidth:1.5
+          }),
+          d.type==="cloud"&&e("g",null,
+            e("ellipse",{cx:0,cy:0,rx:d.size*0.85,ry:d.size*0.45,fill:d.color}),
+            e("ellipse",{cx:-d.size*0.35,cy:-d.size*0.2,rx:d.size*0.5,ry:d.size*0.36,fill:d.color}),
+            e("ellipse",{cx:d.size*0.3,cy:-d.size*0.15,rx:d.size*0.45,ry:d.size*0.3,fill:d.color}),
+          ),
+          d.type==="bomb"&&e("g",null,
+            e("circle",{cx:0,cy:0,r:d.size*0.75,fill:"#444"}),
+            e("line",{x1:0,y1:-d.size*0.75,x2:d.size*0.3,y2:-d.size*1.1,stroke:"#888",strokeWidth:2.5,strokeLinecap:"round"}),
+            e("circle",{cx:d.size*0.3,cy:-d.size*1.1,r:3,fill:"#ffaa00"}),
+            e("circle",{cx:-d.size*0.2,cy:-d.size*0.15,r:d.size*0.18,fill:"#666"}),
+          ),
+          d.type==="rainbow"&&e("g",null,
+            ...[["#ff5050",14],["#ff9900",11],["#ffe600",8],["#44cc44",5],["#3399ff",2],["#9966ff",-1]].map(([rc,ry],ri)=>
+              e("path",{key:ri,d:`M${-d.size*1.1},0 A${d.size*1.1},${d.size*(0.6+ri*0.05)} 0 0,1 ${d.size*1.1},0`,
+                fill:"none",stroke:rc,strokeWidth:3.5,opacity:0.9,
+                transform:`translate(0,${ry})`})
+            ),
+            e("rect",{x:-d.size*1.1,y:0,width:d.size*2.2,height:d.size*0.8,fill:"white",opacity:0.0}),
+          ),
+          // shine
+          !d.bad&&d.type!=="rainbow"&&e("ellipse",{cx:-d.size*0.2,cy:-d.size*0.3,rx:d.size*0.18,ry:d.size*0.1,fill:"white",opacity:0.55}),
+        );
+      }),
+
+      // Particles
+      ...particles.map(p=>
+        e("circle",{key:"pt"+p.id,cx:p.x,cy:p.y,r:p.size,fill:p.color,opacity:p.alpha,})
+      ),
+
+      // Score popups
+      ...collected.map(c=>
+        e("text",{key:"sc"+c.id,x:c.x,y:c.y,
+          textAnchor:"middle",fontFamily:"'Fredoka One',cursive",
+          fontSize:c.bad?18:20,fill:c.bad?"#ff4040":c.points>=50?"#ffd740":"white",
+          stroke:"rgba(0,0,0,0.3)",strokeWidth:2,paintOrder:"stroke",
+          style:{animation:"floatUp .9s ease forwards",pointerEvents:"none"},
+        },c.bad?`${c.points}`:c.points>=40?"★"+c.points:`+${c.points}`)
+      ),
+
+      // Basket
+      phase==="play"&&e("g",{
+        transform:`translate(${basketX},${H-88})`,
+        style:{animation:shakeBasket?"shakeB .4s ease":"none"},
+        filter:"url(#glow)",
+      },
+        // basket body
+        e("path",{d:`M${-BASKET_W/2},0 Q${-BASKET_W/2+8},${BASKET_H} 0,${BASKET_H} Q${BASKET_W/2-8},${BASKET_H} ${BASKET_W/2},0 Z`,
+          fill:"#e8a050",stroke:"#c07830",strokeWidth:2}),
+        // weave lines
+        ...[0.25,0.5,0.75].map((t,ti)=>
+          e("line",{key:"wv"+ti,
+            x1:-BASKET_W/2*(1-t*0.4),y1:BASKET_H*t,
+            x2:BASKET_W/2*(1-t*0.4),y2:BASKET_H*t,
+            stroke:"#c07830",strokeWidth:1,opacity:0.5})
+        ),
+        ...[1,2,3,4].map((t,ti)=>
+          e("line",{key:"wh"+ti,
+            x1:-BASKET_W/2+t*(BASKET_W/5),y1:0,
+            x2:-BASKET_W/2+t*(BASKET_W/5)+4,y2:BASKET_H,
+            stroke:"#c07830",strokeWidth:1,opacity:0.5})
+        ),
+        // rim
+        e("ellipse",{cx:0,cy:0,rx:BASKET_W/2,ry:9,fill:"#f0b860",stroke:"#c07830",strokeWidth:2}),
+        // handle
+        e("path",{d:`M${-BASKET_W/2+6},-2 Q${-BASKET_W/2-18},-32 0,-34 Q${BASKET_W/2+18},-32 ${BASKET_W/2-6},-2`,
+          fill:"none",stroke:"#c07830",strokeWidth:3,strokeLinecap:"round"}),
+        // face
+        e("circle",{cx:-8,cy:BASKET_H*0.45,r:4,fill:"#7a4820",opacity:0.7}),
+        e("circle",{cx:8,cy:BASKET_H*0.45,r:4,fill:"#7a4820",opacity:0.7}),
+        e("path",{d:"M-6,28 Q0,34 6,28",fill:"none",stroke:"#7a4820",strokeWidth:2,strokeLinecap:"round",opacity:0.7}),
+      ),
+
+      // HUD
+      phase==="play"&&e("g",null,
+        // score bg
+        e("rect",{x:8,y:8,width:130,height:52,rx:14,fill:"rgba(255,255,255,0.7)"}),
+        e("text",{x:18,y:28,fontFamily:"'Fredoka One'",fontSize:11,fill:"#c07080",letterSpacing:1},"SCORE"),
+        e("text",{x:18,y:50,fontFamily:"'Fredoka One'",fontSize:22,fill:"#3a1a2e"},score),
+        // level
+        e("rect",{x:W/2-45,y:8,width:90,height:36,rx:12,fill:"rgba(255,255,255,0.7)"}),
+        e("text",{x:W/2,y:30,textAnchor:"middle",fontFamily:"'Fredoka One'",fontSize:14,fill:"#6040a0"},`Level ${level}`),
+        // lives
+        e("g",{transform:`translate(${W-90},8)`},
+          e("rect",{x:0,y:0,width:82,height:36,rx:12,fill:"rgba(255,255,255,0.7)"}),
+          ...[0,1,2].map(i=>
+            e("text",{key:"lv"+i,x:14+i*26,y:26,fontSize:20,
+              opacity:i<lives?1:0.2,
+              style:{animation:i<lives?"heartbeat 1.2s ease-in-out infinite":"none",
+                animationDelay:`${i*0.3}s`}
+            },"❤️")
+          ),
+        ),
+        // combo
+        combo>=3&&e("g",{transform:`translate(8,${H-110})`},
+          e("rect",{x:0,y:0,width:100,height:32,rx:10,fill:"rgba(255,215,80,0.85)"}),
+          e("text",{x:50,y:22,textAnchor:"middle",fontFamily:"'Fredoka One'",fontSize:16,fill:"#7a4800"},`×${combo} Combo!`)
+        ),
+      ),
+
+      // Combo flash
+      comboFlash&&e("g",null,
+        e("text",{x:W/2,y:H/2-30,textAnchor:"middle",
+          fontFamily:"'Fredoka One'",fontSize:46,fill:"#ffd740",
+          stroke:"rgba(120,60,0,0.4)",strokeWidth:3,paintOrder:"stroke",
+          style:{animation:"popIn .7s ease forwards"},
+        },`×${comboFlash} COMBO!`)
+      ),
+
+      // MENU
+      phase==="menu"&&e("g",null,
+        e("rect",{x:0,y:0,width:W,height:H,fill:"rgba(60,20,80,0.45)",rx:24}),
+        e("text",{x:W/2,y:170,textAnchor:"middle",fontFamily:"'Fredoka One'",fontSize:44,
+          fill:"white",stroke:"rgba(180,100,200,0.5)",strokeWidth:3,paintOrder:"stroke",
+          style:{animation:"fadeIn .6s ease"}
+        },"Cloud Catcher"),
+        e("text",{x:W/2,y:205,textAnchor:"middle",fontFamily:"'Nunito'",fontSize:13,
+          fill:"rgba(220,200,255,0.9)",fontWeight:800,letterSpacing:2,
+          style:{animation:"fadeIn .6s ease .1s both"}
+        },"MOVE YOUR MOUSE TO CATCH"),
+        // drop legend
+        ...DROP_TYPES.map((dt,di)=>
+          e("g",{key:"lg"+di,transform:`translate(${W/2-110+di*38},270)`},
+            e("rect",{x:-18,y:-18,width:36,height:36,rx:8,fill:"rgba(255,255,255,0.15)"}),
+            e("text",{x:0,y:6,textAnchor:"middle",fontSize:18},dt.emoji),
+            e("text",{x:0,y:28,textAnchor:"middle",fontFamily:"'Fredoka One'",fontSize:11,
+              fill:dt.bad?"#ff8080":"#ffd6a5"},dt.bad?"−40":`+${dt.points}`)
+          )
+        ),
+        e("rect",{x:W/2-80,y:H/2+30,width:160,height:50,rx:18,
+          fill:"#e060a0",style:{animation:"menuPulse 1.2s ease-in-out infinite",cursor:"pointer"},
+          onClick:startGame}),
+        e("text",{x:W/2,y:H/2+63,textAnchor:"middle",fontFamily:"'Fredoka One'",
+          fontSize:22,fill:"white",style:{cursor:"pointer"},onClick:startGame},"Play!"),
+        best>0&&e("text",{x:W/2,y:H/2+105,textAnchor:"middle",fontFamily:"'Fredoka One'",
+          fontSize:14,fill:"rgba(255,230,130,0.9)"},`Best: ${best}`),
+      ),
+
+      // GAME OVER
+      phase==="over"&&e("g",null,
+        e("rect",{x:0,y:0,width:W,height:H,fill:"rgba(30,10,50,0.88)",rx:24}),
+        e("text",{x:W/2,y:180,textAnchor:"middle",fontFamily:"'Fredoka One'",fontSize:40,
+          fill:"#ff8fab",style:{animation:"popIn .5s ease"}},"Game Over!"),
+        e("text",{x:W/2,y:232,textAnchor:"middle",fontFamily:"'Nunito'",fontSize:14,
+          fill:"rgba(200,180,255,0.8)",fontWeight:800},"Final Score"),
+        e("text",{x:W/2,y:290,textAnchor:"middle",fontFamily:"'Fredoka One'",fontSize:58,
+          fill:"white",style:{animation:"popIn .5s ease .1s both"}},score),
+        score>=best&&score>0&&e("text",{x:W/2,y:328,textAnchor:"middle",fontFamily:"'Fredoka One'",
+          fontSize:16,fill:"#ffd740",style:{animation:"popIn .5s ease .2s both"}},"✨ New Best! ✨"),
+        e("rect",{x:W/2-80,y:370,width:160,height:50,rx:18,fill:"#e060a0",
+          style:{cursor:"pointer"},onClick:startGame}),
+        e("text",{x:W/2,y:402,textAnchor:"middle",fontFamily:"'Fredoka One'",
+          fontSize:22,fill:"white",style:{cursor:"pointer"},onClick:startGame},"Try Again"),
+      ),
+    )
+  );
+}
+
+const COLORS_MAP={};
+ReactDOM.createRoot(document.getElementById("root")).render(e(App));
+</script>
+</body>
+</html>
